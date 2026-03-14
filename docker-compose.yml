@@ -4,55 +4,65 @@ networks:
   bridge:
     driver: bridge
 
-services:
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.3.0
-    container_name: zookeeper
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    networks:
-      - bridge
+volumes:
+  redis-data:
+  rabbitmq-data:
 
-  kafka:
-    image: confluentinc/cp-kafka:7.3.0
-    container_name: kafka
-    depends_on:
-      - zookeeper
+services:
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: rabbitmq
     ports:
-      - "9092:9092"
+      - "5672:5672"
+      - "15672:15672"
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
     networks:
       - bridge
     healthcheck:
-      test: ["CMD", "bash", "-c", "nc -z localhost 9092"]
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
       timeout: 5s
       retries: 10
 
   redis:
-    image: redis:6
+    image: redis:7-alpine
     container_name: redis
     ports:
       - "6379:6379"
+    command: redis-server /usr/local/etc/redis/redis.conf --requirepass ${REDIS_PASSWORD}
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+    volumes:
+      - redis-data:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     networks:
       - bridge
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   producer:
     build: ./producer
     container_name: producer
     ports:
       - "8000:8000"
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - RESULT_TTL_SECONDS=${RESULT_TTL_SECONDS:-1800}
+      - RABBITMQ_HOST=rabbitmq
+      - RABBITMQ_USER=${RABBITMQ_USER}
+      - RABBITMQ_PASS=${RABBITMQ_PASS}
     depends_on:
-      kafka:
+      rabbitmq:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     networks:
       - bridge
 
@@ -60,8 +70,15 @@ services:
     build: ./consumer
     container_name: python-consumer
     command: python3 python-consumer.py
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+      - RABBITMQ_USER=${RABBITMQ_USER}
+      - RABBITMQ_PASS=${RABBITMQ_PASS}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/code-runner:/tmp/code-runner
     depends_on:
-      kafka:
+      rabbitmq:
         condition: service_healthy
       producer:
         condition: service_started
@@ -72,8 +89,15 @@ services:
     build: ./consumer
     container_name: java-consumer
     command: python3 java-consumer.py
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+      - RABBITMQ_USER=${RABBITMQ_USER}
+      - RABBITMQ_PASS=${RABBITMQ_PASS}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/code-runner:/tmp/code-runner
     depends_on:
-      kafka:
+      rabbitmq:
         condition: service_healthy
       producer:
         condition: service_started
@@ -84,10 +108,34 @@ services:
     build: ./consumer
     container_name: cpp-consumer
     command: python3 cpp-consumer.py
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+      - RABBITMQ_USER=${RABBITMQ_USER}
+      - RABBITMQ_PASS=${RABBITMQ_PASS}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/code-runner:/tmp/code-runner
     depends_on:
-      kafka:
+      rabbitmq:
         condition: service_healthy
       producer:
         condition: service_started
     networks:
       - bridge
+
+  # Execution sandbox images — build only, never run as services.
+  # Build with: docker compose build code-runner-python code-runner-java code-runner-cpp
+  code-runner-python:
+    build: ./execution-images/python
+    image: code-runner-python:latest
+    profiles: ["build-only"]
+
+  code-runner-java:
+    build: ./execution-images/java
+    image: code-runner-java:latest
+    profiles: ["build-only"]
+
+  code-runner-cpp:
+    build: ./execution-images/cpp
+    image: code-runner-cpp:latest
+    profiles: ["build-only"]

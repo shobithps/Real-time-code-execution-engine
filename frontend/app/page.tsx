@@ -1,12 +1,12 @@
 "use client";
 
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Card } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
-import { Play, Copy, Trash2, Terminal, Code } from 'lucide-react';
+import { Play, Copy, Trash2, Terminal, Code, Keyboard } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const LANGUAGES = [
@@ -17,119 +17,187 @@ const LANGUAGES = [
 
 const SAMPLE_CODE = {
   python: `# Python Example
-def fibonacci(n):
-    if n <= 1:
-        return n
-    return fibonacci(n - 1) + fibonacci(n - 2)
+name = input("Enter your name: ")
+n = int(input("Enter a number: "))
 
-print("Fibonacci sequence:")
-for i in range(10):
-    print(f"F({i}) = {fibonacci(i)}")`,
+print(f"Hello, {name}!")
+print(f"Fibonacci sequence up to F({n}):")
+
+def fibonacci(x):
+    if x <= 1:
+        return x
+    return fibonacci(x - 1) + fibonacci(x - 2)
+
+for i in range(n):
+    print(f"  F({i}) = {fibonacci(i)}")`,
   java: `// Java Example
+import java.util.Scanner;
+
 public class Main {
     public static void main(String[] args) {
-        System.out.println("Fibonacci sequence:");
-        for (int i = 0; i < 10; i++) {
-            System.out.println("F(" + i + ") = " + fibonacci(i));
+        Scanner sc = new Scanner(System.in);
+        System.out.print("Enter your name: ");
+        String name = sc.nextLine();
+        System.out.print("Enter a number: ");
+        int n = sc.nextInt();
+
+        System.out.println("Hello, " + name + "!");
+        System.out.println("Fibonacci sequence up to F(" + n + "):");
+        for (int i = 0; i < n; i++) {
+            System.out.println("  F(" + i + ") = " + fibonacci(i));
         }
     }
-    
-    static int fibonacci(int n) {
-        if (n <= 1) return n;
-        return fibonacci(n - 1) + fibonacci(n - 2);
+
+    static int fibonacci(int x) {
+        if (x <= 1) return x;
+        return fibonacci(x - 1) + fibonacci(x - 2);
     }
 }`,
   cpp: `// C++ Example
 #include <iostream>
+#include <string>
 using namespace std;
 
-int fibonacci(int n) {
-    if (n <= 1) return n;
-    return fibonacci(n - 1) + fibonacci(n - 2);
+int fibonacci(int x) {
+    if (x <= 1) return x;
+    return fibonacci(x - 1) + fibonacci(x - 2);
 }
 
 int main() {
-    cout << "Fibonacci sequence:" << endl;
-    for (int i = 0; i < 10; i++) {
-        cout << "F(" << i << ") = " << fibonacci(i) << endl;
+    string name;
+    int n;
+
+    cout << "Enter your name: ";
+    getline(cin, name);
+    cout << "Enter a number: ";
+    cin >> n;
+
+    cout << "Hello, " << name << "!" << endl;
+    cout << "Fibonacci sequence up to F(" << n << "):" << endl;
+    for (int i = 0; i < n; i++) {
+        cout << "  F(" << i << ") = " << fibonacci(i) << endl;
     }
     return 0;
 }`,
 };
 
+const SAMPLE_INPUT = {
+  python: `Alice\n8`,
+  java: `Alice\n8`,
+  cpp: `Alice\n8`,
+};
+
+const MAX_POLL_ATTEMPTS = 30;
+
 export default function Home() {
   const [selectedLanguage, setSelectedLanguage] = useState('python');
   const [code, setCode] = useState(SAMPLE_CODE.python);
+  const [userInput, setUserInput] = useState(SAMPLE_INPUT.python);
   const [output, setOutput] = useState('');
   const [isRunning, setIsRunning] = useState(false);
+  const pollRef = useRef<NodeJS.Timeout | null>(null);
 
   const handleLanguageChange = (language: string) => {
     setSelectedLanguage(language);
     setCode(SAMPLE_CODE[language as keyof typeof SAMPLE_CODE] || '');
+    setUserInput(SAMPLE_INPUT[language as keyof typeof SAMPLE_INPUT] || '');
     setOutput('');
   };
 
+  const stopPolling = () => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  };
+
   const handleRunCode = async () => {
-  setIsRunning(true);
-  setOutput("Submitting code to processing queue...");
+    stopPolling();
+    setIsRunning(true);
+    setOutput("Submitting code to processing queue...");
 
-  try {
-    const response = await fetch("http://localhost:8000/submit-code", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        code,
-        language: selectedLanguage,
-        input_data: "",
-        user_id: "frontend-user",
-      }),
-    });
+    try {
+      const response = await fetch("http://localhost:8000/submit-code", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code,
+          language: selectedLanguage,
+          input_data: userInput,
+          user_id: "frontend-user",
+        }),
+      });
 
-    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-    const result = await response.json();
-
-    setOutput(
-      `✓ ${result.message}\n\n` +
-      `Request ID: ${result.request_id}\n` +
-      `Status: ${result.status}\n` +
-      `Timestamp: ${result.timestamp}\n\n` +
-      `Your code has been queued for processing in the Kafka broker.`
-    );
-
-    // Start polling for results
-    const interval = setInterval(async () => {
-      const res = await fetch(`http://localhost:8000/get-result/${result.request_id}`);
-      const data = await res.json();
-
-      if (data.status === "completed") {
-        clearInterval(interval);
-        setOutput(
-          `Output:\n${data.output.stdout || ""}\n` +
-          `Error:\n${data.output.stderr || ""}\n` +
-          `Exit Code: ${data.output.returncode}\n`
-        );
+      if (!response.ok) {
+        const err = await response.json().catch(() => null);
+        throw new Error(err?.detail || `HTTP error ${response.status}`);
       }
-    }, 2000); // poll every 2s
 
-  } catch (error: any) {
-    setOutput(`❌ Connection Error: ${error.message}`);
-  } finally {
-    setIsRunning(false);
-  }
-};
+      const result = await response.json();
 
+      setOutput(
+        `Request ID: ${result.request_id}\n` +
+        `Status: ${result.status}\n\n` +
+        `Waiting for execution result...`
+      );
+
+      let attempts = 0;
+      pollRef.current = setInterval(async () => {
+        attempts++;
+        if (attempts > MAX_POLL_ATTEMPTS) {
+          stopPolling();
+          setOutput((prev) => prev + "\n\nPolling timed out. The execution may still be in progress.");
+          setIsRunning(false);
+          return;
+        }
+
+        try {
+          const res = await fetch(`http://localhost:8000/get-result/${result.request_id}`);
+          const data = await res.json();
+
+          if (data.status === "completed") {
+            stopPolling();
+            const stdout = data.output?.stdout || "";
+            const stderr = data.output?.stderr || "";
+            const exitCode = data.output?.returncode ?? "N/A";
+
+            let outputText = "";
+            if (stdout) outputText += stdout;
+            if (stderr) outputText += (outputText ? "\n" : "") + `stderr:\n${stderr}`;
+            outputText += (outputText ? "\n" : "") + `Exit Code: ${exitCode}`;
+
+            setOutput(outputText);
+            setIsRunning(false);
+          }
+        } catch {
+          stopPolling();
+          setOutput("Lost connection while polling for results.");
+          setIsRunning(false);
+        }
+      }, 2000);
+
+    } catch (error: any) {
+      setOutput(`Connection Error: ${error.message}`);
+      setIsRunning(false);
+    }
+  };
 
   const handleCopyCode = () => {
     navigator.clipboard.writeText(code);
   };
 
   const handleClearEditor = () => {
+    stopPolling();
     setCode('');
+    setUserInput('');
     setOutput('');
+    setIsRunning(false);
   };
 
   const handleClearOutput = () => {
+    stopPolling();
     setOutput('');
+    setIsRunning(false);
   };
 
   const selectedLang = LANGUAGES.find(lang => lang.value === selectedLanguage);
@@ -195,12 +263,24 @@ export default function Home() {
               value={code}
               onChange={(e) => setCode(e.target.value)}
               placeholder="Write your code here..."
-              className="w-full h-full min-h-[400px] resize-none border-0 bg-slate-900 text-slate-100 font-mono text-sm leading-relaxed focus-visible:ring-0 focus-visible:ring-offset-0"
+              className="w-full h-full min-h-[350px] resize-none border-0 bg-slate-900 text-slate-100 font-mono text-sm leading-relaxed focus-visible:ring-0 focus-visible:ring-offset-0"
             />
           </div>
-          <div className="p-4 border-t border-slate-700">
-            <Button 
-              onClick={handleRunCode} 
+          <div className="px-4 pt-3 pb-2 border-t border-slate-700">
+            <div className="flex items-center gap-2 mb-2">
+              <Keyboard className="h-3 w-3 text-slate-400" />
+              <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">Input (stdin)</span>
+            </div>
+            <Textarea
+              value={userInput}
+              onChange={(e) => setUserInput(e.target.value)}
+              placeholder="Enter input for your program (one value per line)..."
+              className="w-full h-20 resize-none border border-slate-700 bg-slate-900 text-slate-100 font-mono text-sm leading-relaxed focus-visible:ring-0 focus-visible:ring-offset-0 rounded-md"
+            />
+          </div>
+          <div className="p-4 pt-2">
+            <Button
+              onClick={handleRunCode}
               disabled={isRunning || !code.trim()}
               className="w-full bg-green-600 hover:bg-green-700 disabled:bg-slate-700"
             >
