@@ -87,7 +87,20 @@ const SAMPLE_INPUT = {
   cpp: `Alice\n8`,
 };
 
-const MAX_POLL_ATTEMPTS = 30;
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+function formatCompletedOutput(data: {
+  output?: { stdout?: string; stderr?: string; returncode?: number };
+}) {
+  const stdout = data.output?.stdout ?? "";
+  const stderr = data.output?.stderr ?? "";
+  const exitCode = data.output?.returncode ?? "N/A";
+  let text = "";
+  if (stdout) text += stdout;
+  if (stderr) text += (text ? "\n" : "") + `stderr:\n${stderr}`;
+  text += (text ? "\n" : "") + `Exit Code: ${exitCode}`;
+  return text;
+}
 
 export default function Home() {
   const [selectedLanguage, setSelectedLanguage] = useState('python');
@@ -95,7 +108,8 @@ export default function Home() {
   const [userInput, setUserInput] = useState(SAMPLE_INPUT.python);
   const [output, setOutput] = useState('');
   const [isRunning, setIsRunning] = useState(false);
-  const pollRef = useRef<NodeJS.Timeout | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const streamFinishedRef = useRef(false);
 
   const handleLanguageChange = (language: string) => {
     setSelectedLanguage(language);
@@ -104,20 +118,21 @@ export default function Home() {
     setOutput('');
   };
 
-  const stopPolling = () => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
+  const closeResultStream = () => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
     }
   };
 
   const handleRunCode = async () => {
-    stopPolling();
+    closeResultStream();
+    streamFinishedRef.current = false;
     setIsRunning(true);
     setOutput("Submitting code to processing queue...");
 
     try {
-      const response = await fetch("http://localhost:8000/submit-code", {
+      const response = await fetch(`${API_BASE}/submit-code`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -138,46 +153,63 @@ export default function Home() {
       setOutput(
         `Request ID: ${result.request_id}\n` +
         `Status: ${result.status}\n\n` +
-        `Waiting for execution result...`
+        `Waiting for execution result (SSE)...`
       );
 
-      let attempts = 0;
-      pollRef.current = setInterval(async () => {
-        attempts++;
-        if (attempts > MAX_POLL_ATTEMPTS) {
-          stopPolling();
-          setOutput((prev) => prev + "\n\nPolling timed out. The execution may still be in progress.");
-          setIsRunning(false);
-          return;
-        }
+      const es = new EventSource(`${API_BASE}/stream-result/${result.request_id}`);
+      eventSourceRef.current = es;
 
+      es.onmessage = (ev) => {
         try {
-          const res = await fetch(`http://localhost:8000/get-result/${result.request_id}`);
-          const data = await res.json();
-
+          const data = JSON.parse(ev.data);
+          if (data.error) {
+            streamFinishedRef.current = true;
+            closeResultStream();
+            setOutput(
+              (prev) =>
+                prev +
+                `\n\n${data.detail ?? data.error}`
+            );
+            setIsRunning(false);
+            return;
+          }
           if (data.status === "completed") {
-            stopPolling();
-            const stdout = data.output?.stdout || "";
-            const stderr = data.output?.stderr || "";
-            const exitCode = data.output?.returncode ?? "N/A";
-
-            let outputText = "";
-            if (stdout) outputText += stdout;
-            if (stderr) outputText += (outputText ? "\n" : "") + `stderr:\n${stderr}`;
-            outputText += (outputText ? "\n" : "") + `Exit Code: ${exitCode}`;
-
-            setOutput(outputText);
+            streamFinishedRef.current = true;
+            closeResultStream();
+            setOutput(formatCompletedOutput(data));
             setIsRunning(false);
           }
         } catch {
-          stopPolling();
-          setOutput("Lost connection while polling for results.");
+          streamFinishedRef.current = true;
+          closeResultStream();
+          setOutput("Invalid response from result stream.");
           setIsRunning(false);
         }
-      }, 2000);
+      };
 
-    } catch (error: any) {
-      setOutput(`Connection Error: ${error.message}`);
+      es.onerror = () => {
+        if (streamFinishedRef.current) {
+          return;
+        }
+        closeResultStream();
+        void (async () => {
+          try {
+            const res = await fetch(`${API_BASE}/get-result/${result.request_id}`);
+            const data = await res.json();
+            if (data.status === "completed") {
+              setOutput(formatCompletedOutput(data));
+            } else {
+              setOutput((prev) => prev + "\n\nSSE connection closed. Try again or refresh.");
+            }
+          } catch {
+            setOutput((prev) => prev + "\n\nLost connection while waiting for results.");
+          }
+          setIsRunning(false);
+        })();
+      };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      setOutput(`Connection Error: ${message}`);
       setIsRunning(false);
     }
   };
@@ -187,7 +219,7 @@ export default function Home() {
   };
 
   const handleClearEditor = () => {
-    stopPolling();
+    closeResultStream();
     setCode('');
     setUserInput('');
     setOutput('');
@@ -195,7 +227,7 @@ export default function Home() {
   };
 
   const handleClearOutput = () => {
-    stopPolling();
+    closeResultStream();
     setOutput('');
     setIsRunning(false);
   };

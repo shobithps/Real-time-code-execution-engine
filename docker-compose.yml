@@ -53,6 +53,7 @@ services:
     ports:
       - "8000:8000"
     environment:
+      - REDIS_HOST=redis
       - REDIS_PASSWORD=${REDIS_PASSWORD}
       - RESULT_TTL_SECONDS=${RESULT_TTL_SECONDS:-1800}
       - RABBITMQ_HOST=rabbitmq

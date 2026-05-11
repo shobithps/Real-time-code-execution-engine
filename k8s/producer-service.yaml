@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: code-execution-producer
+  labels:
+    app: code-execution-producer
+spec:
+  type: ClusterIP
+  selector:
+    app: code-execution-producer
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

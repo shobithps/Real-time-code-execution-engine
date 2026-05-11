@@ -1,6 +1,4 @@
-FROM eclipse-temurin:17-jdk-alpine
-
-RUN adduser -D -u 1000 runner
-
+FROM eclipse-temurin:17-jdk
+RUN useradd -m -s /bin/sh runner
 WORKDIR /sandbox
 USER runner

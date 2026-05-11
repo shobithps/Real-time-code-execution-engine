@@ -1,0 +1,36 @@
+# Requires KEDA installed in the cluster.
+# Requires a Deployment named python-consumer (create separately from consumer/).
+# Replace rabbitmq connection strings and secrets.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: rabbitmq-trigger-auth
+spec:
+  secretTargetRef:
+    - parameterName: host
+      name: code-execution-secrets
+      key: rabbitmq-host
+    - parameterName: username
+      name: code-execution-secrets
+      key: rabbitmq-user
+    - parameterName: password
+      name: code-execution-secrets
+      key: rabbitmq-password
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: python-consumer-scaler
+spec:
+  scaleTargetRef:
+    name: python-consumer
+  minReplicaCount: 1
+  maxReplicaCount: 20
+  triggers:
+    - type: rabbitmq
+      metadata:
+        queueName: python-queue
+        mode: QueueLength
+        value: "5"
+      authenticationRef:
+        name: rabbitmq-trigger-auth

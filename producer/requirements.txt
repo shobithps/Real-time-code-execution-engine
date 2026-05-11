@@ -2,5 +2,6 @@ fastapi==0.104.1
 uvicorn
 pika
 python-multipart==0.0.6
+pydantic>=2.0
 redis
 slowapi

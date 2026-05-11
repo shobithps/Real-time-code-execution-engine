@@ -1,24 +1,30 @@
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
-import pika
 import json
 import logging
-import re
 import os
+import re
 import threading
-from typing import Optional
+import time
 from datetime import datetime
+from typing import Optional
+
+import pika
 import redis
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, field_validator
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
 RESULT_TTL_SECONDS = int(os.getenv("RESULT_TTL_SECONDS", "1800"))
+SSE_STREAM_TIMEOUT_SECONDS = int(os.getenv("SSE_STREAM_TIMEOUT_SECONDS", "120"))
+RESULT_PUBSUB_PREFIX = "code-result:"
 RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "rabbitmq")
 RABBITMQ_USER = os.getenv("RABBITMQ_USER", "coderunner")
 RABBITMQ_PASS = os.getenv("RABBITMQ_PASS", "")
@@ -41,7 +47,7 @@ app.add_middleware(
 )
 
 redis_client = redis.Redis(
-    host="redis",
+    host=REDIS_HOST,
     port=6379,
     db=0,
     password=REDIS_PASSWORD,
@@ -96,6 +102,67 @@ def publish_message(routing_key: str, message: dict):
                 content_type="application/json",
             ),
         )
+
+
+def _result_pub_channel(request_id: str) -> str:
+    return f"{RESULT_PUBSUB_PREFIX}{request_id}"
+
+
+def _sse_event(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def _generate_result_sse(request_id: str):
+    if not re.match(r"^req_\d{8}_\d{6}_\d+$", request_id):
+        yield _sse_event({"error": "invalid_request_id"})
+        return
+
+    pubsub = redis_client.pubsub()
+    channel = _result_pub_channel(request_id)
+    pubsub.subscribe(channel)
+    try:
+        raw = redis_client.get(request_id)
+        if raw:
+            try:
+                obj = json.loads(raw)
+                if obj.get("status") == "completed":
+                    yield _sse_event(obj)
+                    return
+            except json.JSONDecodeError:
+                pass
+
+        deadline = time.monotonic() + SSE_STREAM_TIMEOUT_SECONDS
+        last_keepalive = time.monotonic()
+
+        while time.monotonic() < deadline:
+            msg = pubsub.get_message(timeout=1.0, ignore_subscribe_messages=True)
+            if msg and msg.get("type") == "message":
+                raw = redis_client.get(request_id)
+                if raw:
+                    try:
+                        obj = json.loads(raw)
+                        if obj.get("status") == "completed":
+                            yield _sse_event(obj)
+                            return
+                    except json.JSONDecodeError:
+                        pass
+
+            if time.monotonic() - last_keepalive >= 15:
+                yield ": keepalive\n\n"
+                last_keepalive = time.monotonic()
+
+        yield _sse_event(
+            {
+                "error": "timeout",
+                "detail": f"No completed result within {SSE_STREAM_TIMEOUT_SECONDS}s",
+            }
+        )
+    finally:
+        try:
+            pubsub.unsubscribe(channel)
+            pubsub.close()
+        except Exception:
+            pass
 
 
 class CodeRequest(BaseModel):
@@ -167,22 +234,22 @@ async def shutdown_event():
 
 @app.post("/submit-code", response_model=CodeResponse)
 @limiter.limit("10/minute")
-def submit_code(request: CodeRequest, req: Request):
+def submit_code(request: Request, payload: CodeRequest):
     try:
         request_id = f"req_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
         timestamp = datetime.now().isoformat()
 
         message = {
             "request_id": request_id,
-            "code": request.code,
-            "language": request.language,
-            "input_data": request.input_data,
-            "user_id": request.user_id,
+            "code": payload.code,
+            "language": payload.language,
+            "input_data": payload.input_data,
+            "user_id": payload.user_id,
             "timestamp": timestamp,
             "status": "submitted",
         }
 
-        publish_message(routing_key=request.language, message=message)
+        publish_message(routing_key=payload.language, message=message)
 
         redis_client.setex(
             request_id,
@@ -205,14 +272,25 @@ def submit_code(request: CodeRequest, req: Request):
 
 @app.post("/submit-result")
 def submit_result(result: CodeResult):
-    result_data = result.dict()
+    result_data = result.model_dump()
     result_data["timestamp"] = datetime.now().isoformat()
-    redis_client.setex(
-        result.request_id,
-        RESULT_TTL_SECONDS,
-        json.dumps(result_data),
-    )
+    payload = json.dumps(result_data)
+    redis_client.setex(result.request_id, RESULT_TTL_SECONDS, payload)
+    redis_client.publish(_result_pub_channel(result.request_id), "ready")
     return {"message": "Result stored in Redis"}
+
+
+@app.get("/stream-result/{request_id}")
+def stream_result(request_id: str):
+    return StreamingResponse(
+        _generate_result_sse(request_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/get-result/{request_id}")

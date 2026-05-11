@@ -1,0 +1,66 @@
+# Template: replace image and Secret references before applying.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: code-execution-producer
+  labels:
+    app: code-execution-producer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: code-execution-producer
+  template:
+    metadata:
+      labels:
+        app: code-execution-producer
+    spec:
+      containers:
+        - name: producer
+          image: ghcr.io/YOUR_ORG/code-execution-producer:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: REDIS_HOST
+              value: redis.default.svc.cluster.local
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: code-execution-secrets
+                  key: redis-password
+            - name: RABBITMQ_HOST
+              value: rabbitmq.default.svc.cluster.local
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: code-execution-secrets
+                  key: rabbitmq-user
+            - name: RABBITMQ_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: code-execution-secrets
+                  key: rabbitmq-password
+            - name: RESULT_TTL_SECONDS
+              value: "1800"
+            - name: SSE_STREAM_TIMEOUT_SECONDS
+              value: "120"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
